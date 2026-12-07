@@ -164,7 +164,6 @@ class SampledUniZeroMTPolicy(UniZeroPolicy):
                 analysis_dormant_ratio=False,
                 action_space_size=6,
                 group_size=8,
-                attention='causal',
                 num_layers=2,
                 num_heads=8,
                 embed_dim=768,

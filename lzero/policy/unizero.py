@@ -163,8 +163,6 @@ class UniZeroPolicy(MuZeroPolicy):
                 action_space_size=6,
                 # (int) The size of the group, related to simulation normalization.
                 group_size=8,  # NOTE: sim_norm
-                # (str) The type of attention mechanism used. Options could be ['causal'].
-                attention='causal',
                 # (int) The number of layers in the model.
                 num_layers=2,
                 # (int) The number of attention heads.

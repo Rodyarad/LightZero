@@ -13,6 +13,7 @@ from lzero.model.sampled_unizero_model import SampledUniZeroModel
 from lzero.model.unizero_model import UniZeroModel
 from lzero.model.unizero_world_models.tokenizer import Tokenizer
 from lzero.model.unizero_world_models.world_model import WorldModel
+from lzero.model.unizero_world_models.slicer import AggregationHead, AggregationPolicyHeadCont
 from lzero.mcts.tree_search.search_path import SearchPathTracker
 from lzero.policy.sampled_unizero import SampledUniZeroPolicy
 from lzero.policy.unizero import UniZeroPolicy
@@ -67,6 +68,40 @@ def observation_ids(model, env_id, mode='collect'):
 
 def action(continuous, value=1):
     return np.full(3, value, dtype=np.float32) if continuous else value
+
+
+@pytest.mark.parametrize('continuous', [False, True])
+def test_slot_heads_aggregate_without_causal_transformers(continuous):
+    model = make_world(continuous)
+    assert isinstance(model.head_rewards, AggregationHead)
+    assert isinstance(model.head_value, AggregationHead)
+    assert isinstance(model.head_policy, AggregationPolicyHeadCont if continuous else AggregationHead)
+    assert not hasattr(model, 'causal_policy_transformer')
+    assert not hasattr(model, 'head_causal_prob_policy')
+
+    x = torch.randn(2, 8, 16)
+    for head, start in ((model.head_value, 0), (model.head_rewards, 2)):
+        pooled = x[:, start:start + 2].sum(dim=1, keepdim=True)
+        torch.testing.assert_close(head(x, 8, 0)[:, :1], head.head_module(pooled))
+    assert model.head_policy(x, 8, 0).shape == (2, 2, 6 if continuous else 3)
+
+
+def test_slot_attention_is_fixed_block_causal():
+    model = make_world()
+    mask = model.transformer.blocks[0].attn.mask
+    half_block = model.config.tokens_per_block // 2
+    groups = torch.arange(model.config.max_tokens) // half_block
+    torch.testing.assert_close(mask, (groups[:, None] >= groups[None, :]).to(mask.dtype))
+    assert not hasattr(model.transformer.config, 'slot_attention_mask')
+    assert not hasattr(model.transformer.config, 'attention')
+
+
+def test_non_slot_attention_remains_token_causal():
+    cfg = world_config(model_type='vector', obs_type='vector', tokens_per_block=2,
+                       max_tokens=10, context_length=4)
+    model = WorldModel(cfg, Tokenizer(torch.nn.Identity(), None, obs_type='vector'))
+    mask = model.transformer.blocks[0].attn.mask
+    torch.testing.assert_close(mask, torch.tril(torch.ones_like(mask)))
 
 
 @pytest.mark.parametrize('continuous', [False, True])
