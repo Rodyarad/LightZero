@@ -242,3 +242,41 @@ class AggregationPolicyHeadCont(Slicer):
         output = torch.cat([output['mu'], output['sigma']], dim=-1)
 
         return output
+
+
+class ClsTransformerHead(Slicer):
+    """Pool the selected tokens of each timestep with a learned CLS token."""
+
+    def __init__(
+            self,
+            max_blocks: int,
+            block_mask: torch.Tensor,
+            transformer_module: nn.Module,
+            head_module: nn.Module,
+            embed_dim: int,
+            output_dim: int,
+            continuous_policy: bool = False,
+    ) -> None:
+        super().__init__(max_blocks, block_mask)
+        self.transformer_module = transformer_module
+        self.head_module = head_module
+        self.continuous_policy = continuous_policy
+        self.output_dim = output_dim * (2 if continuous_policy else 1)
+        self.cls_token = nn.Parameter(torch.empty(1, 1, embed_dim))
+        nn.init.normal_(self.cls_token, std=0.02)
+
+    def forward(self, x: torch.Tensor, num_steps: int, prev_steps: int) -> torch.Tensor:
+        selected = x[:, self.compute_slice(num_steps, prev_steps), :]
+        batch_size, token_count, embed_dim = selected.shape
+        if token_count % self.num_kept_tokens:
+            raise ValueError("CLS head requires complete token groups for every timestep")
+        num_blocks = token_count // self.num_kept_tokens
+        if num_blocks == 0:
+            return x.new_empty(batch_size, 0, self.output_dim)
+        tokens = selected.reshape(batch_size * num_blocks, self.num_kept_tokens, embed_dim)
+        cls = self.cls_token.expand(batch_size * num_blocks, -1, -1)
+        cls_outputs = self.transformer_module(torch.cat((cls, tokens), dim=1))[:, 0]
+        output = self.head_module(cls_outputs)
+        if self.continuous_policy:
+            output = torch.cat((output['mu'], output['sigma']), dim=-1)
+        return output.reshape(batch_size, num_blocks, self.output_dim)

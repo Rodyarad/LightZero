@@ -336,18 +336,26 @@ class Transformer(nn.Module):
     A Transformer model implementation.
     """
 
-    def __init__(self, config: TransformerConfig, task_embed: Optional[nn.Module] = None) -> None:
+    def __init__(
+            self, config: TransformerConfig, task_embed: Optional[nn.Module] = None,
+            role: str = 'backbone',
+    ) -> None:
         """
         Overview:
             Initializes the Transformer model.
         Arguments:
             - config (:obj:`TransformerConfig`): The configuration object for the model.
             - task_embed (:obj:`Optional[nn.Module]`): An optional module for generating task embeddings.
+            - role (:obj:`str`): 'backbone' uses causal attention (block-causal for slots);
+              'head' uses full bidirectional attention.
         """
         super().__init__()
+        if role not in ('backbone', 'head'):
+            raise ValueError(f"Unknown transformer role: {role!r}")
         self.config = config
+        self.role = role
         self.drop = nn.Dropout(config.embed_pdrop)
-        self.blocks = nn.ModuleList([Block(config) for _ in range(config.num_layers)])
+        self.blocks = nn.ModuleList([Block(config, role=role) for _ in range(config.num_layers)])
         self.ln_f = nn.LayerNorm(config.embed_dim)
 
         self.task_embed = task_embed
@@ -383,7 +391,7 @@ class Block(nn.Module):
     A single Transformer block, consisting of self-attention and a feed-forward network.
     """
 
-    def __init__(self, config: TransformerConfig) -> None:
+    def __init__(self, config: TransformerConfig, role: str = 'backbone') -> None:
         """
         Overview:
             Initializes a Transformer block.
@@ -401,7 +409,7 @@ class Block(nn.Module):
         self.ln1 = nn.LayerNorm(config.embed_dim)
         self.ln2 = nn.LayerNorm(config.embed_dim)
 
-        self.attn = SelfAttention(config)
+        self.attn = SelfAttention(config, role=role)
 
         if config.moe_in_transformer:
             from .moe import MoELayer
@@ -474,7 +482,7 @@ class SelfAttention(nn.Module):
     Implements the self-attention mechanism for a Transformer.
     """
 
-    def __init__(self, config: TransformerConfig) -> None:
+    def __init__(self, config: TransformerConfig, role: str = 'backbone') -> None:
         """
         Overview:
             Initializes the SelfAttention module.
@@ -507,7 +515,9 @@ class SelfAttention(nn.Module):
         if self.use_register_token:
             mask_size += self.register_token_num * 5
         causal_mask = torch.tril(torch.ones(mask_size, mask_size))
-        if config.model_type == 'slot':
+        if role == 'head':
+            selected_mask = torch.ones(mask_size, mask_size)
+        elif config.model_type == 'slot':
             block_causal_mask = torch.max(causal_mask, torch.block_diag(
                 *[torch.ones(config.tokens_per_block // 2, config.tokens_per_block // 2)
                   for _ in range(mask_size * 2 // config.tokens_per_block)]))

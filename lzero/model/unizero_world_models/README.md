@@ -1,3 +1,18 @@
+## Slot prediction heads (comet_cls_heads)
+
+The slot world model uses three independent one-layer transformers for policy,
+value, and reward. Each head selects the relevant tokens from each timestep
+(observation slots for policy/value, slot-action tokens for reward), prepends
+its own trainable CLS token, and projects the resulting CLS output to logits.
+The continuous policy projects its CLS output to `mu` and `sigma`.
+The head transformers use full bidirectional attention over CLS and all selected
+tokens, with an explicit all-ones attention mask. The backbone keeps its
+block-causal mask. This is selected at construction through the transformer
+`role` parameter (`'backbone'` by default, `'head'` for CLS heads), independently
+of `model_type`, without modifying masks after initialization. The heads do not use
+STICA probabilities or share weights with each other. The non-slot heads and
+the slot dynamics/observation head are unchanged.
+
 ## Single-task context windows (cache-free inference)
 
 The single-task `WorldModel` uses three separate lengths, measured in timestep blocks:

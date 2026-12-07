@@ -2,6 +2,7 @@ import datetime
 import logging
 import os
 from collections import OrderedDict, defaultdict
+from copy import deepcopy
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import matplotlib.pyplot as plt
@@ -20,7 +21,7 @@ from torch.distributions import (Categorical, Independent, Normal,
                                  TanhTransform, TransformedDistribution)
 
 from .kv_caching import KeysValues
-from .slicer import Head, PolicyHeadCont, AggregationHead, AggregationPolicyHeadCont
+from .slicer import Head, PolicyHeadCont, ClsTransformerHead
 from .tokenizer import Tokenizer
 from .transformer import Transformer, TransformerConfig
 from .utils import (LossWithIntermediateLosses, WorldModelOutput, hash_state,
@@ -107,17 +108,19 @@ class WorldModel(nn.Module):
 
         # Head modules
         if self.model_type == 'slot':
-            self.head_rewards = self._create_agg_head(self.act_tokens_pattern, self.support_size)
+            self.head_rewards = self._create_cls_head(self.act_tokens_pattern, self.support_size)
             self.head_observations = self._create_head_for_latent(self.act_tokens_pattern, self.obs_per_embdding_dim, \
                                                         self._get_final_norm(self.final_norm_option_in_obs_head)  # NOTE: using the specified normalization method for observations head
                                                        )
             if self.continuous_action_space:
                 self.sigma_type = self.config.sigma_type
                 self.bound_type = self.config.bound_type
-                self.head_policy = self._create_agg_head_cont(self.value_policy_tokens_pattern, self.action_space_size)
+                self.head_policy = self._create_cls_head(
+                    self.value_policy_tokens_pattern, self.action_space_size, continuous_policy=True
+                )
             else:
-                self.head_policy = self._create_agg_head(self.value_policy_tokens_pattern, self.action_space_size)
-            self.head_value = self._create_agg_head(self.value_policy_tokens_pattern, self.support_size)
+                self.head_policy = self._create_cls_head(self.value_policy_tokens_pattern, self.action_space_size)
+            self.head_value = self._create_cls_head(self.value_policy_tokens_pattern, self.support_size)
             self.head_proj = self._create_mlp_head(self.obs_per_embdding_dim * 2, self.obs_per_embdding_dim)
         else:
             self.head_rewards = self._create_head(self.act_tokens_pattern, self.support_size)
@@ -589,24 +592,49 @@ class WorldModel(nn.Module):
             head_module=nn.Sequential(*modules)
         )
 
-    def _create_agg_head(self, block_mask: torch.Tensor, output_dim: int, norm_layer=None) -> AggregationHead:
-        """
-        Create head module for slot-based models (policy/value).
-        Aggregates K tokens per block by summing, then passes the result to an MLP.
-        """
-        modules = [
-            nn.LayerNorm(self.config.embed_dim),
-            nn.Linear(self.config.embed_dim, self.config.embed_dim*4),
-            nn.LayerNorm(self.config.embed_dim*4),
-            nn.GELU(approximate='tanh'),
-            nn.Linear(self.config.embed_dim*4, output_dim)
-        ]
-        if norm_layer:
-            modules.append(norm_layer)
-        return AggregationHead(
+    def _create_cls_head(
+            self, block_mask: torch.Tensor, output_dim: int, continuous_policy: bool = False
+    ) -> ClsTransformerHead:
+        """Create a separate slot transformer and learned CLS token for one prediction head."""
+        num_tokens = int(block_mask.sum().item())
+        head_config = deepcopy(self.config)
+        head_config.tokens_per_block = num_tokens + 1
+        head_config.max_blocks = 1
+        if isinstance(head_config, dict):
+            head_config.max_tokens = head_config.tokens_per_block
+        head_config.num_layers = 1
+        head_config.task_embed_option = 'none'
+        head_transformer = Transformer(head_config, role='head')
+
+        if continuous_policy:
+            from ding.model.common import ReparameterizationHead
+            head_module = ReparameterizationHead(
+                input_size=self.config.embed_dim,
+                output_size=output_dim,
+                layer_num=2,
+                sigma_type=self.sigma_type,
+                activation=nn.GELU(approximate='tanh'),
+                fixed_sigma_value=self.config.fixed_sigma_value if self.sigma_type == 'fixed' else 0.5,
+                norm_type=None,
+                bound_type=self.bound_type,
+            )
+            self.fc_policy_head = head_module
+        else:
+            head_module = nn.Sequential(
+                nn.LayerNorm(self.config.embed_dim),
+                nn.Linear(self.config.embed_dim, self.config.embed_dim * 4),
+                nn.LayerNorm(self.config.embed_dim * 4),
+                nn.GELU(approximate='tanh'),
+                nn.Linear(self.config.embed_dim * 4, output_dim),
+            )
+        return ClsTransformerHead(
             max_blocks=self.config.max_blocks,
             block_mask=block_mask,
-            head_module=nn.Sequential(*modules)
+            transformer_module=head_transformer,
+            head_module=head_module,
+            embed_dim=self.config.embed_dim,
+            output_dim=output_dim,
+            continuous_policy=continuous_policy,
         )
     
     def _create_mlp_head(self, input_dim: int, output_dim: int):
@@ -639,24 +667,6 @@ class WorldModel(nn.Module):
             head_module=self.fc_policy_head
         )
     
-    def _create_agg_head_cont(self, block_mask: torch.Tensor, output_dim: int, norm_layer=None) -> AggregationPolicyHeadCont:
-        from ding.model.common import ReparameterizationHead
-        self.fc_policy_head = ReparameterizationHead(
-            input_size=self.config.embed_dim,
-            output_size=output_dim,
-            layer_num=2,
-            sigma_type=self.sigma_type,
-            activation=nn.GELU(approximate='tanh'),
-            fixed_sigma_value=self.config.fixed_sigma_value if self.sigma_type == 'fixed' else 0.5,
-            norm_type=None,
-            bound_type=self.bound_type
-        )
-        return AggregationPolicyHeadCont(
-            max_blocks=self.config.max_blocks,
-            block_mask=block_mask,
-            head_module=self.fc_policy_head
-        )
-
     def _initialize_last_layer(self) -> None:
         """Initialize the last linear layer."""
         last_linear_layer_init_zero = True  # TODO

@@ -13,7 +13,7 @@ from lzero.model.sampled_unizero_model import SampledUniZeroModel
 from lzero.model.unizero_model import UniZeroModel
 from lzero.model.unizero_world_models.tokenizer import Tokenizer
 from lzero.model.unizero_world_models.world_model import WorldModel
-from lzero.model.unizero_world_models.slicer import AggregationHead, AggregationPolicyHeadCont
+from lzero.model.unizero_world_models.slicer import ClsTransformerHead
 from lzero.mcts.tree_search.search_path import SearchPathTracker
 from lzero.policy.sampled_unizero import SampledUniZeroPolicy
 from lzero.policy.unizero import UniZeroPolicy
@@ -71,23 +71,37 @@ def action(continuous, value=1):
 
 
 @pytest.mark.parametrize('continuous', [False, True])
-def test_slot_heads_aggregate_without_causal_transformers(continuous):
+def test_slot_heads_have_independent_trainable_cls_transformers(continuous):
     model = make_world(continuous)
-    assert isinstance(model.head_rewards, AggregationHead)
-    assert isinstance(model.head_value, AggregationHead)
-    assert isinstance(model.head_policy, AggregationPolicyHeadCont if continuous else AggregationHead)
-    assert not hasattr(model, 'causal_policy_transformer')
+    heads = (model.head_rewards, model.head_policy, model.head_value)
+    assert all(isinstance(head, ClsTransformerHead) for head in heads)
+    assert len({id(head.transformer_module) for head in heads}) == 3
+    assert len({id(head.cls_token) for head in heads}) == 3
+    for head in heads:
+        assert head.cls_token.requires_grad
+        assert head.transformer_module.role == 'head'
+        assert head.transformer_module.config.model_type == 'slot'
+        assert len(head.transformer_module.blocks) == 1
+        # The entire head mask is full, including CLS and every selected token.
+        n = head.num_kept_tokens + 1
+        torch.testing.assert_close(head.transformer_module.blocks[0].attn.mask, torch.ones(n, n))
     assert not hasattr(model, 'head_causal_prob_policy')
 
-    x = torch.randn(2, 8, 16)
-    for head, start in ((model.head_value, 0), (model.head_rewards, 2)):
-        pooled = x[:, start:start + 2].sum(dim=1, keepdim=True)
-        torch.testing.assert_close(head(x, 8, 0)[:, :1], head.head_module(pooled))
+    x = torch.randn(2, 8, 16, requires_grad=True)
+    assert model.head_rewards(x, 8, 0).shape == (2, 2, 7)
+    assert model.head_value(x, 8, 0).shape == (2, 2, 7)
     assert model.head_policy(x, 8, 0).shape == (2, 2, 6 if continuous else 3)
+    # Head outputs must remain connected to each head's CLS parameter.
+    if not continuous:
+        torch.nn.init.normal_(model.head_policy.head_module[-1].weight, std=0.03)
+    for head in heads:
+        head(x, 8, 0).sum().backward(retain_graph=True)
+        assert head.cls_token.grad is not None
 
 
 def test_slot_attention_is_fixed_block_causal():
     model = make_world()
+    assert model.transformer.role == 'backbone'
     mask = model.transformer.blocks[0].attn.mask
     half_block = model.config.tokens_per_block // 2
     groups = torch.arange(model.config.max_tokens) // half_block
